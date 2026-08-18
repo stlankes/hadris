@@ -200,27 +200,46 @@ impl<'a, DATA: Read + Write + Seek> FileWriter<'a, DATA> {
         while written < buf.len() {
             // Check if we need a new cluster
             if self.current_cluster.is_none() || self.offset_in_cluster >= cluster_size {
-                // Allocate via the routed helper so the FAT cache (when
-                // installed) sees the mutation. The helper acquires both
-                // cache+data locks internally in canonical order.
-                let hint = self.current_cluster.map(|c| c.0 as u32 + 1).unwrap_or(2);
-                let new_cluster = self.fs.allocate_cluster_routed(hint).await?;
+                // The entry may already own a chain, because a writer
+                // overwrites a file in place. Follow that chain before
+                // reaching for a fresh cluster: allocating unconditionally
+                // would overwrite the link below and orphan everything the
+                // file already holds.
+                let existing = match self.current_cluster {
+                    Some(current) => self.fs.next_cluster_routed(current.0).await?,
+                    None => None,
+                };
 
-                // Update FSInfo tracking (FAT32 only)
-                self.fs.decrement_free_count();
-                self.fs.update_next_free_hint(new_cluster);
+                let cluster = match existing {
+                    Some(cluster) => cluster,
+                    None => {
+                        // Past the end of the chain (or the file had none):
+                        // allocate via the routed helper so the FAT cache
+                        // (when installed) sees the mutation. The helper
+                        // acquires both cache+data locks internally in
+                        // canonical order.
+                        let hint = self.current_cluster.map(|c| c.0 as u32 + 1).unwrap_or(2);
+                        let new_cluster = self.fs.allocate_cluster_routed(hint).await?;
 
-                // Link previous cluster to the new one (also routed).
-                if let Some(prev) = self.current_cluster {
-                    self.fs.write_clus_routed(prev.0, new_cluster).await?;
-                }
+                        // Update FSInfo tracking (FAT32 only)
+                        self.fs.decrement_free_count();
+                        self.fs.update_next_free_hint(new_cluster);
+
+                        // Link previous cluster to the new one (also routed).
+                        if let Some(prev) = self.current_cluster {
+                            self.fs.write_clus_routed(prev.0, new_cluster).await?;
+                        }
+
+                        new_cluster
+                    }
+                };
 
                 // Update first cluster if this is the first allocation
                 if self.first_cluster.is_none() {
-                    self.first_cluster = Some(Cluster(new_cluster as usize));
+                    self.first_cluster = Some(Cluster(cluster as usize));
                 }
 
-                self.current_cluster = Some(Cluster(new_cluster as usize));
+                self.current_cluster = Some(Cluster(cluster as usize));
                 self.offset_in_cluster = 0;
             }
 
